@@ -168,6 +168,8 @@ def get_document_raster(
         raise HTTPException(404, "Not found")
 
     path_str: str | None = None
+    fallback_path_str: str | None = None
+    fallback_reason: str | None = None
     pages_sorted = sorted(doc.pages or [], key=lambda p: p.page_index)
     if page_index is not None:
         pg = next((p for p in pages_sorted if p.page_index == page_index), None)
@@ -176,25 +178,44 @@ def get_document_raster(
         if layer == "original":
             path_str = pg.image_path
         else:
-            path_str = pg.enhanced_path or doc.enhanced_path
+            # Prefer per-page enhanced, then doc-level enhanced (only valid for the
+            # page that the doc-level enhancement was run on — typically page 0).
+            path_str = pg.enhanced_path or (doc.enhanced_path if pg.page_index == 0 else None)
+            fallback_path_str = pg.image_path
+            if not pg.enhanced_path:
+                fallback_reason = "enhanced_not_run_for_page"
     else:
         if layer == "original":
             path_str = doc.original_path
         else:
             path_str = doc.enhanced_path
+            fallback_path_str = doc.original_path
+            if not doc.enhanced_path:
+                fallback_reason = "enhanced_not_run"
 
-    if not path_str:
-        raise HTTPException(404, "Raster not available")
+    # Resolve to a real on-disk file. When the requested layer is missing, fall back
+    # to the original raster (UI still shows a meaningful image instead of a broken
+    # icon). The X-Raster-Fallback header lets clients detect the substitution.
+    resolved = _resolve_storage_file(path_str) if path_str else None
+    used_fallback = False
+    if not (resolved and Path(resolved).is_file()):
+        resolved = _resolve_storage_file(fallback_path_str) if fallback_path_str else None
+        used_fallback = bool(resolved and Path(resolved).is_file())
+        if not used_fallback:
+            raise HTTPException(404, "Raster not available")
 
-    resolved = _resolve_storage_file(path_str)
-    if not resolved:
-        raise HTTPException(404, "File missing on disk")
     p = Path(resolved)
-    if not p.is_file():
-        raise HTTPException(404, "File missing on disk")
-
     media = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
-    return FileResponse(str(p), media_type=media)
+    # Browser cache: the frontend already busts the URL with a ?v=<updated_at> query
+    # param after re-runs / tuning, so any unchanged URL is safe to cache aggressively.
+    # Eliminates the per-nav refetch storm that was making the hosted portal feel slow.
+    headers: dict[str, str] = {"Cache-Control": "private, max-age=86400, immutable"}
+    if used_fallback:
+        headers["X-Raster-Fallback"] = fallback_reason or "missing_layer"
+        # Don't cache fallbacks as aggressively — once the real enhanced raster lands
+        # we want clients to pick it up promptly. 30s revalidation is enough.
+        headers["Cache-Control"] = "private, max-age=30, must-revalidate"
+    return FileResponse(str(p), media_type=media, headers=headers)
 
 
 @router.get("/{doc_id}", response_model=DocumentOut)

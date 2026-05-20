@@ -43,12 +43,26 @@ export function formatQs(value: number | null | undefined): string {
   return Number(value).toFixed(2);
 }
 
+export interface OcrCharT {
+  char: string;
+  /** 0..1 per-character confidence from the OCR engine. */
+  confidence: number;
+}
+
 export interface OcrBoxT {
   text: string;
-  /** 0..1 confidence from the OCR engine (Tesseract returns -1..100; we normalize to 0..1). */
+  /** 0..1 word-level confidence from the OCR engine. */
   confidence: number;
-  /** Polygon corners in image pixel space: [[x,y]*4]. */
+  /** Polygon corners in image pixel space ([[x,y]*4]) or [] when the engine doesn't return them. */
   box: number[][];
+  /** Optional per-character confidence (Gemini Vision provides this; legacy engines do not). */
+  chars?: OcrCharT[] | null;
+  /**
+   * Glyph origin tag from Gemini Vision: "printed" body text, "handwritten"
+   * margin annotations, or "stamp" impressions. Defaults to "printed" on legacy
+   * payloads. The QC heatmap visually distinguishes handwritten / stamped tokens.
+   */
+  kind?: "printed" | "handwritten" | "stamp" | null;
 }
 
 export interface DocumentPageT {
@@ -83,6 +97,10 @@ export interface EnhancementReportT {
   mean_shift: number;
   hist_before: number[];
   hist_after: number[];
+  skew_angle_deg?: number | null;
+  content_warning?: string | null;
+  esrgan_used?: boolean;
+  esrgan_status?: string | null;
 }
 
 export interface AbstractPagePatchT {

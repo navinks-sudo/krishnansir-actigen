@@ -128,7 +128,7 @@ def compute_qs_post(image_path: str) -> dict:
     return _qs_lenient_from_gray(gray)
 
 
-def _page_profile(image_path: str, *, lenient: bool) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def _page_profile_uncached(image_path: str, *, lenient: bool) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     if not image_path:
         return None, None
     p = Path(image_path)
@@ -160,11 +160,41 @@ def _page_profile(image_path: str, *, lenient: bool) -> tuple[Optional[dict[str,
     return qs_metrics, image_params
 
 
+# In-process page-profile cache keyed by (path, mtime_ns, size, lenient).
+# Without this, every GET /api/documents/{id} re-runs cv2.Laplacian + std + mean
+# on every page from disk — for a 19-page doc that's 38 disk reads + 38 OpenCV
+# runs per request. With the cache the same call is sub-millisecond on a hit.
+_PAGE_PROFILE_CACHE_MAX = 512
+_page_profile_cache: dict[tuple, tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]] = {}
+
+
+def _page_profile(image_path: str, *, lenient: bool) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    if not image_path:
+        return None, None
+    try:
+        st = Path(image_path).stat()
+    except (OSError, ValueError):
+        return None, None
+    key = (image_path, st.st_mtime_ns, st.st_size, lenient)
+    cached = _page_profile_cache.get(key)
+    if cached is not None:
+        return cached
+    out = _page_profile_uncached(image_path, lenient=lenient)
+    # Bounded LRU eviction — drop oldest entry once cap reached.
+    if len(_page_profile_cache) >= _PAGE_PROFILE_CACHE_MAX:
+        try:
+            _page_profile_cache.pop(next(iter(_page_profile_cache)))
+        except StopIteration:
+            pass
+    _page_profile_cache[key] = out
+    return out
+
+
 def compute_page_profile(image_path: str) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Initial QS breakdown (strict) + raster stats for UI."""
+    """Initial QS breakdown (strict) + raster stats for UI. mtime-cached for speed."""
     return _page_profile(image_path, lenient=False)
 
 
 def compute_page_profile_post(image_path: str) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """Post QS breakdown (lenient) + raster stats — used for the enhanced page preview."""
+    """Post QS breakdown (lenient) + raster stats — used for the enhanced page preview. mtime-cached."""
     return _page_profile(image_path, lenient=True)

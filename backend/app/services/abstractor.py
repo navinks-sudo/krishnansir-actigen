@@ -1,47 +1,19 @@
-"""Abstractor — Gemini → extractive LSA fallback.
+"""Abstractor — Gemini-only meaningful summaries.
 
-Configure ``GEMINI_API_KEY``. With no key set, falls back to Sumy LSA so the pipeline keeps
-running, but the output will be less meaningful than the Gemini path.
-
-Default summary length is 3 sentences (terse, decision-focused). The pipeline routes can pass
-a different ``sentences`` count if a richer overall summary is needed.
+Default summary length is 3 sentences (terse, decision-focused). The pipeline routes can
+pass a different ``sentences`` count if a richer overall summary is needed.
 """
-import logging
+from __future__ import annotations
 
-from sumy.parsers.plaintext import PlaintextParser
-from sumy.nlp.tokenizers import Tokenizer
-from sumy.summarizers.lsa import LsaSummarizer
-from sumy.nlp.stemmers import Stemmer
-from sumy.utils import get_stop_words
-import nltk
+import logging
 
 from . import gemini_client
 
 logger = logging.getLogger(__name__)
 
 
-def _ensure_nltk():
-    try:
-        nltk.data.find("tokenizers/punkt")
-    except LookupError:
-        try:
-            nltk.download("punkt", quiet=True)
-        except Exception:
-            pass
-    try:
-        nltk.data.find("tokenizers/punkt_tab")
-    except LookupError:
-        try:
-            nltk.download("punkt_tab", quiet=True)
-        except Exception:
-            pass
-
-
 def _summary_prompt(n: int) -> str:
-    """Prompt tuned for *meaningful* short summaries of Mizoram Legislative Assembly OCR text.
-
-    The model is told to capture decisions/outcomes, identify the document, and stay grounded.
-    """
+    """Prompt tuned for *meaningful* short summaries of Mizoram Legislative Assembly OCR text."""
     return (
         "You write SHORT, MEANINGFUL summaries of Mizoram Legislative Assembly documents from "
         "noisy OCR text. Reply with JSON only:\n"
@@ -59,12 +31,12 @@ def _summary_prompt(n: int) -> str:
     )
 
 
-def _summarize_gemini(text: str, sentences: int) -> str:
+def summarize(text: str, sentences: int = 3) -> str:
+    if not text or not text.strip():
+        return ""
     if not gemini_client.is_configured():
         return ""
-    snippet = (text or "").strip()[:18000]
-    if not snippet:
-        return ""
+    snippet = text.strip()[:18000]
     n = max(1, min(8, sentences))
     system = _summary_prompt(n)
     data = gemini_client.chat_json(system, snippet, max_tokens=1200)
@@ -72,22 +44,3 @@ def _summarize_gemini(text: str, sentences: int) -> str:
         return ""
     s = data.get("summary")
     return s.strip() if isinstance(s, str) else ""
-
-
-def summarize(text: str, sentences: int = 3) -> str:
-    if not text or not text.strip():
-        return ""
-    out = _summarize_gemini(text, sentences)
-    if out:
-        return out
-    _ensure_nltk()
-    try:
-        parser = PlaintextParser.from_string(text, Tokenizer("english"))
-        stemmer = Stemmer("english")
-        summarizer = LsaSummarizer(stemmer)
-        summarizer.stop_words = get_stop_words("english")
-        result = summarizer(parser.document, sentences)
-        return " ".join(str(s) for s in result)
-    except Exception:
-        parts = [s.strip() for s in text.replace("\n", " ").split(".") if s.strip()]
-        return ". ".join(parts[:sentences]) + ("." if parts else "")

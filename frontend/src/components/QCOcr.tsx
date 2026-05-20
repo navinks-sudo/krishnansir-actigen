@@ -121,6 +121,46 @@ export default function QCOcr({ doc, onUpdate }: Props) {
       setBusy(false);
     }
   };
+
+  // While OCR is running on a multi-page doc, poll the doc state every 6s so the
+  // operator can watch pages flip green as Gemini finishes them. The backend now
+  // commits after every page (resumable) so this poll surfaces real progress.
+  useEffect(() => {
+    if (!busy || !perPageMode) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const fresh = await api.get(doc.id);
+        if (!cancelled) onUpdate(fresh);
+      } catch {
+        /* ignore — keep polling */
+      }
+    };
+    const id = window.setInterval(tick, 6000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [busy, perPageMode, doc.id, onUpdate]);
+
+  // Auto-detect when a doc was left in `status=processing` (long-running OCR died
+  // mid-flight on a previous session) and let the operator unstick it.
+  const isStuckProcessing = doc.status === "processing" && !busy;
+  const recoverStuck = async () => {
+    try {
+      const url = `/api/pipeline/${doc.id}/recover`;
+      const r = await fetch(url, { method: "POST", headers: { ...(await import("../lib/auth")).authHeaders() } });
+      if (r.ok) onUpdate(await r.json());
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // Count pages that already have committed OCR + per-word data — basis of the progress chip.
+  const pagesDone = useMemo(
+    () => pages.filter((p) => (p.ocr_text ?? "").trim().length > 0 && (p.ocr_boxes?.length ?? 0) > 0).length,
+    [pages],
+  );
   const save = async () => {
     setBusy(true);
     try {
@@ -219,6 +259,33 @@ export default function QCOcr({ doc, onUpdate }: Props) {
 
   return (
     <div className="space-y-5">
+      {isStuckProcessing && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-sm text-amber-950 flex items-center justify-between gap-3">
+          <div>
+            <strong className="font-semibold">OCR was interrupted.</strong>{" "}
+            A previous run is marked <code className="font-mono text-xs">processing</code> but is no longer active —
+            likely a page reload or server restart mid-run.
+            <span className="ml-2 text-amber-800">
+              {pagesDone}/{pages.length} pages already saved · resuming will skip those.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button type="button" onClick={recoverStuck} className="btn-soft text-xs">
+              Reset status
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await recoverStuck();
+                run();
+              }}
+              className="btn-primary text-xs"
+            >
+              Resume OCR
+            </button>
+          </div>
+        </div>
+      )}
       <div className="flex items-end justify-between flex-wrap gap-3">
         <div>
           <h2 className="font-display text-2xl font-bold tracking-tight flex items-center gap-2">
@@ -248,6 +315,15 @@ export default function QCOcr({ doc, onUpdate }: Props) {
               ))}
             </select>
           </label>
+          {perPageMode && busy && (
+            <span
+              className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 border border-sky-200 px-2.5 py-1 text-[11px] font-semibold text-sky-900"
+              title="OCR persists after every page so partial progress survives a disconnect."
+            >
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Processing · {pagesDone}/{pages.length} pages done
+            </span>
+          )}
           {!ready && (
             <button type="button" onClick={run} disabled={busy} className="btn-primary">
               <Play className="w-4 h-4" /> Run OCR

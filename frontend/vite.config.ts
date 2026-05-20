@@ -4,7 +4,8 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   server: {
-    port: 5173,
+    port: 5555,
+    strictPort: true,
     // Windows + folders like Downloads/OneDrive often miss FS events; polling makes HMR reliable.
     watch: {
       usePolling: true,

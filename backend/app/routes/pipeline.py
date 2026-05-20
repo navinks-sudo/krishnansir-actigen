@@ -1,6 +1,8 @@
 """Pipeline orchestration: run each stage on a document."""
 import json
+import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import cv2
 from fastapi import APIRouter, Depends, HTTPException
@@ -111,6 +113,22 @@ def _advance_stage(doc: Document):
         pass
 
 
+def _reset_to_stage(doc: Document, stage: str) -> None:
+    """Re-running an earlier stage must rewind `current_stage` back to that stage.
+    Otherwise the QC banner / approve button still target the later stage the
+    pipeline had advanced to, so the Re-run feels like nothing happened.
+    """
+    if stage not in STAGE_ORDER:
+        return
+    try:
+        cur_idx = STAGE_ORDER.index(doc.current_stage) if doc.current_stage in STAGE_ORDER else len(STAGE_ORDER)
+    except ValueError:
+        cur_idx = len(STAGE_ORDER)
+    target_idx = STAGE_ORDER.index(stage)
+    if target_idx <= cur_idx:
+        doc.current_stage = stage
+
+
 # ---------- Stage 1: Enhancement ----------
 @router.post("/{doc_id}/enhance")
 def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
@@ -165,6 +183,7 @@ def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Dep
                 ep = str(Path(enhanced_path).resolve())
                 d.post_qs = round(float(compute_qs_post(ep)["qs"]), 2)
                 d.enhancement_passes = passes_max
+                _reset_to_stage(d, "enhancement")
                 d.status = "qc_pending"
                 db.commit()
                 db.expire_all()
@@ -248,6 +267,7 @@ def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Dep
                     d.initial_qs = round(float(compute_qs(d.original_path)["qs"]), 2)
                 d.post_qs = round(float(compute_qs_post(first.enhanced_path)["qs"]), 2)
                 d.enhancement_passes = passes_max
+                _reset_to_stage(d, "enhancement")
                 d.status = "qc_pending"
                 db.commit()
                 db.expire_all()
@@ -363,6 +383,7 @@ def tune_enhancement_manual(
     doc.enhanced_path = str(Path(enhanced_path).resolve())
     # Keep doc.initial_qs as set at upload / SOP (do not replace on each tune — avoids confusing gauges).
     doc.post_qs = post_on_disk
+    _reset_to_stage(doc, "enhancement")
     doc.status = "qc_pending"
     db.commit()
 
@@ -411,9 +432,15 @@ def list_ocr_languages():
 def run_ocr(
     doc_id: int,
     lang: str | None = None,
+    force: bool = False,
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
+    """Resumable OCR: persists after every page so a 21-page PDF can be re-run
+    after a client disconnect / server restart and pick up where it left off.
+
+    Pages with non-empty ``ocr_text`` are skipped unless ``?force=true``.
+    """
     doc = (
         db.query(Document)
         .options(joinedload(Document.pages))
@@ -429,28 +456,80 @@ def run_ocr(
     ocr_payload: dict = {}
 
     if pages_sorted:
-        parts: list[tuple[int, str]] = []
         engines: list[str] = []
         hints: list[str] = []
+        skipped = 0
+        processed = 0
+        # Split pages into already-done (skip) and to-process. Run the latter in
+        # parallel — Gemini OCR is I/O-bound on a remote API, so a handful of
+        # worker threads cuts wall-clock time roughly N× without burning CPU.
+        todo: list[DocumentPage] = []
         for pg in pages_sorted:
-            txt, meta = _extract_ocr_for_page_meta(pg, lang=lang)
-            pg.ocr_text = txt
-            pg.corrected_ocr_text = txt
-            parts.append((pg.page_index, txt))
-            if meta:
-                engines.append(str(meta.get("engine") or ""))
-                if meta.get("hint"):
-                    hints.append(str(meta["hint"]))
-                # Persist per-word OCR boxes (text + confidence + bounding box) for the
-                # word-level confidence heatmap UI.
-                raw_boxes = meta.get("boxes") or []
-                if isinstance(raw_boxes, list) and raw_boxes:
-                    pg.ocr_boxes = raw_boxes
+            already_done = bool((pg.ocr_text or "").strip() and (pg.ocr_boxes or []))
+            if already_done and not force:
+                skipped += 1
+            else:
+                todo.append(pg)
+
+        max_workers = max(1, min(int(os.environ.get("OCR_PARALLEL_WORKERS", "4").strip() or 4), len(todo) or 1))
+
+        # The worker fn copies just the path so we don't hold a DB session across threads.
+        page_ids = [(p.id, p.page_index) for p in todo]
+        paths_by_id = {p.id: p.image_path for p in todo}
+        # Use enhanced when present so OCR runs on the cleanest raster.
+        enh_by_id = {p.id: getattr(p, "enhanced_path", None) for p in todo}
+
+        def _worker(pg_id: int) -> tuple[int, str, dict | None]:
+            src = enh_by_id.get(pg_id) or paths_by_id.get(pg_id)
+            if not src:
+                return (pg_id, "", None)
+            try:
+                result = ocr.extract_text(src, lang=lang)
+                return (pg_id, result.get("text") or "", result)
+            except Exception as e:
+                return (pg_id, "", {"engine": "error", "hint": f"OCR worker failed: {e!r}"})
+
+        if todo:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(_worker, pid): (pid, idx) for pid, idx in page_ids}
+                for fut in as_completed(futures):
+                    pid, idx = futures[fut]
+                    try:
+                        _, txt, meta = fut.result()
+                    except Exception as e:
+                        txt, meta = "", {"engine": "error", "hint": repr(e)}
+                    # Re-query the page row from THIS thread's session and persist.
+                    pg = db.query(DocumentPage).filter(DocumentPage.id == pid).one_or_none()
+                    if pg is None:
+                        continue
+                    pg.ocr_text = txt
+                    pg.corrected_ocr_text = txt
+                    if meta:
+                        engines.append(str(meta.get("engine") or ""))
+                        if meta.get("hint"):
+                            hints.append(str(meta["hint"]))
+                        raw_boxes = meta.get("boxes") or []
+                        if isinstance(raw_boxes, list) and raw_boxes:
+                            pg.ocr_boxes = raw_boxes
+                    processed += 1
+                    # Persist after EVERY page so partial progress survives a kill / disconnect.
+                    db.commit()
+
+        # Rebuild the doc-level joined text from whatever pages have OCR text now.
+        # This works for both the resume-from-partial case and a fresh full run.
+        loaded_pages = sorted(
+            db.query(DocumentPage).filter(DocumentPage.document_id == doc_id).all(),
+            key=lambda p: p.page_index,
+        )
+        parts = [(p.page_index, p.ocr_text or "") for p in loaded_pages]
+        doc = db.query(Document).filter(Document.id == doc_id).one()
         doc.raw_ocr = join_marked_pages(parts)
         doc.corrected_ocr = doc.raw_ocr
         ocr_payload = {
             "mode": "per_page",
             "pages": len(pages_sorted),
+            "processed": processed,
+            "skipped_already_done": skipped,
             "engines": engines,
             "hints": list(dict.fromkeys(hints)),
             "lang": lang or "auto",
@@ -466,6 +545,7 @@ def run_ocr(
         ocr.compute_cer(doc.corrected_ocr or "", doc.raw_ocr or "") * 100,
         2,
     )
+    _reset_to_stage(doc, "ocr")
     doc.status = "qc_pending"
     db.commit()
     loaded = (
@@ -702,6 +782,7 @@ def run_classify(doc_id: int, db: Session = Depends(get_db), user: User = Depend
         doc.doc_class = result["top"]
         doc.doc_class_scores = result["scores"]
         page_payload = result
+    _reset_to_stage(doc, "doc_class")
     doc.status = "qc_pending"
     db.commit()
     loaded = (
@@ -775,6 +856,7 @@ def run_index(doc_id: int, db: Session = Depends(get_db), user: User = Depends(c
     )
     md = index_genius.extract_metadata(src_text, doc_class=doc.doc_class)
     doc.index_metadata = md
+    _reset_to_stage(doc, "index_genius")
     doc.status = "qc_pending"
     db.commit()
     loaded = (
@@ -854,6 +936,7 @@ def run_abstract(doc_id: int, db: Session = Depends(get_db), user: User = Depend
         doc.corrected_overall_abstract = summary
         payload = {"abstract": summary, "mode": "full", "overall": summary}
 
+    _reset_to_stage(doc, "abstractor")
     doc.status = "qc_pending"
     db.commit()
     loaded = (
@@ -989,6 +1072,43 @@ def reject_stage(doc_id: int, db: Session = Depends(get_db), user: User = Depend
     if not doc:
         raise HTTPException(404, "Not found")
     doc.status = "pending"  # stays on current stage, ready to re-run
+    db.commit()
+    loaded = (
+        db.query(Document)
+        .options(joinedload(Document.pages))
+        .filter(Document.id == doc_id)
+        .one()
+    )
+    return serialize_document(loaded, True)
+
+
+@router.post("/{doc_id}/recover", response_model=DocumentOut)
+def recover_stuck(doc_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Reset a document whose previous stage run died mid-flight (status=processing).
+
+    Long-running stages — OCR on a 21-page PDF or ESRGAN on a noisy upload — can
+    outlast the HTTP request that started them. When the client disconnects or the
+    server is restarted, the doc is left at ``status=processing`` and the UI can't
+    re-trigger the stage (the Re-run button gates on qc_pending / pending).
+
+    This endpoint flips status back to ``pending`` so the operator can press Re-run.
+    Any partial per-page progress already committed (OCR text for the first N pages,
+    enhanced rasters for the first M pages) is preserved — the resumable runners
+    will skip those and only process the remainder.
+    """
+    doc = db.get(Document, doc_id)
+    if not doc:
+        raise HTTPException(404, "Not found")
+    if doc.status != "processing":
+        # Idempotent — no-op when not stuck.
+        loaded = (
+            db.query(Document)
+            .options(joinedload(Document.pages))
+            .filter(Document.id == doc_id)
+            .one()
+        )
+        return serialize_document(loaded, True)
+    doc.status = "pending"
     db.commit()
     loaded = (
         db.query(Document)

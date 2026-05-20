@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { OcrBoxT } from "../lib/api";
+import { OcrBoxT, OcrCharT } from "../lib/api";
 
 interface Props {
   boxes: OcrBoxT[];
@@ -42,20 +42,42 @@ const COLORS: Record<Bucket, { bg: string; text: string; ring: string; chip: str
   },
 };
 
-/** A character-level micro-bar: each char gets a tile whose intensity tracks the parent word's
- *  confidence. Adds a subtle jitter per char so visually similar words aren't indistinguishable. */
-function CharStrip({ text, confidence }: { text: string; confidence: number }) {
-  const chars = Array.from(text);
-  return (
-    <div className="mt-0.5 flex h-1.5 gap-[1px] overflow-hidden rounded-sm">
-      {chars.map((_, i) => {
-        // Per-char wobble: ±15% confidence. Lower-confidence words show more variation.
+/** Character-level confidence strip.
+ *
+ * When the OCR engine returned real per-char scores (Gemini Vision), each tile is
+ * coloured by that character's own confidence and a tooltip shows `<char> · NN%`.
+ * Falls back to a synthetic per-char wobble derived from the word confidence so
+ * the strip still renders for engines that only emit word-level scores. */
+function CharStrip({
+  text,
+  confidence,
+  chars,
+}: {
+  text: string;
+  confidence: number;
+  chars?: OcrCharT[] | null;
+}) {
+  const real = chars && chars.length > 0;
+  const items: { char: string; conf: number; real: boolean }[] = real
+    ? chars!.map((c) => ({ char: c.char, conf: c.confidence, real: true }))
+    : Array.from(text).map((ch, i) => {
         const wobble = ((i * 37) % 30) / 100 - 0.15;
         const c = Math.max(0, Math.min(1, confidence * (1 + wobble * (1 - confidence))));
-        const b = bucketOf(c);
+        return { char: ch, conf: c, real: false };
+      });
+  return (
+    <div className="mt-0.5 flex h-1.5 gap-[1px] overflow-hidden rounded-sm">
+      {items.map((it, i) => {
+        const b = bucketOf(it.conf);
         const bgClass =
           b === "high" ? "bg-emerald-400/80" : b === "mid" ? "bg-amber-400/80" : "bg-rose-400/80";
-        return <div key={i} className={`flex-1 ${bgClass}`} />;
+        return (
+          <div
+            key={i}
+            className={`flex-1 ${bgClass}`}
+            title={`${it.real ? "" : "(approx) "}'${it.char}' · ${(it.conf * 100).toFixed(1)}%`}
+          />
+        );
       })}
     </div>
   );
@@ -74,12 +96,40 @@ export default function OcrConfidenceHeatmap({ boxes, limit = 1500 }: Props) {
   const stats = useMemo(() => {
     const buckets = { high: 0, mid: 0, low: 0 };
     let sum = 0;
+    const charBuckets = { high: 0, mid: 0, low: 0 };
+    let charSum = 0;
+    let charCount = 0;
+    let wordsWithChars = 0;
+    let handwritten = 0;
+    let stamps = 0;
     for (const b of usable) {
       buckets[bucketOf(b.confidence)] += 1;
       sum += b.confidence;
+      if (b.kind === "handwritten") handwritten += 1;
+      else if (b.kind === "stamp") stamps += 1;
+      if (b.chars && b.chars.length > 0) {
+        wordsWithChars += 1;
+        for (const ch of b.chars) {
+          charBuckets[bucketOf(ch.confidence)] += 1;
+          charSum += ch.confidence;
+          charCount += 1;
+        }
+      }
     }
     const n = usable.length || 1;
-    return { ...buckets, avg: sum / n, count: usable.length };
+    return {
+      ...buckets,
+      avg: sum / n,
+      count: usable.length,
+      charAvg: charCount ? charSum / charCount : 0,
+      charCount,
+      charHigh: charBuckets.high,
+      charMid: charBuckets.mid,
+      charLow: charBuckets.low,
+      wordsWithChars,
+      handwritten,
+      stamps,
+    };
   }, [usable]);
 
   if (!usable.length) {
@@ -91,15 +141,35 @@ export default function OcrConfidenceHeatmap({ boxes, limit = 1500 }: Props) {
   }
 
   const avgPct = Math.round(stats.avg * 100);
+  const charAvgPct = Math.round(stats.charAvg * 100);
   const total = stats.count;
+  const hasCharLevel = stats.charCount > 0;
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="chip border border-violet-200 bg-violet-50 text-violet-800">
-            Avg confidence · {avgPct}%
+            Word · avg {avgPct}%
           </span>
+          {hasCharLevel && (
+            <span className="chip border border-indigo-200 bg-indigo-50 text-indigo-800" title={`${stats.charCount} characters scored across ${stats.wordsWithChars} words`}>
+              Char · avg {charAvgPct}% ({stats.charCount} chars)
+            </span>
+          )}
+          {stats.handwritten > 0 && (
+            <span
+              className="chip border border-purple-300 bg-purple-50 text-purple-900"
+              title="Handwritten archival annotations detected by Gemini Vision — e.g. '5th Session', '2-3-19', '(IV)-A-(V)'. Index Genius extracts these into Session / Filing Date / Reference Code."
+            >
+              ✍ {stats.handwritten} handwritten
+            </span>
+          )}
+          {stats.stamps > 0 && (
+            <span className="chip border border-fuchsia-200 bg-fuchsia-50 text-fuchsia-900" title="Inked rubber-stamp impressions">
+              ◉ {stats.stamps} stamps
+            </span>
+          )}
           <span className="chip border border-emerald-200 bg-emerald-50 text-emerald-800">
             {stats.high} high
           </span>
@@ -149,23 +219,63 @@ export default function OcrConfidenceHeatmap({ boxes, limit = 1500 }: Props) {
             const c = COLORS[bk];
             const pct = Math.round(b.confidence * 100);
             const isHover = hoverIdx === i;
+            const isHandwritten = b.kind === "handwritten";
+            const isStamp = b.kind === "stamp";
+            const kindBadge = isHandwritten ? "✍" : isStamp ? "◉" : null;
             return (
               <div
                 key={`w-${i}`}
                 onMouseEnter={() => setHoverIdx(i)}
                 onMouseLeave={() => setHoverIdx((h) => (h === i ? null : h))}
                 className={`group relative cursor-default select-text rounded-md px-1.5 py-0.5 text-[13px] font-mono leading-snug ring-1 transition ${c.bg} ${c.text} ${c.ring} ${
+                  isHandwritten ? "italic underline decoration-purple-400 decoration-2 underline-offset-2" : ""
+                } ${
+                  isStamp ? "ring-fuchsia-400" : ""
+                } ${
                   isHover ? "ring-2 ring-violet-500 z-10" : ""
                 }`}
-                title={`"${b.text}" — ${pct}% confident`}
+                title={`"${b.text}" — ${pct}% confident${isHandwritten ? " (handwritten)" : isStamp ? " (stamp)" : ""}`}
               >
-                <div className="whitespace-pre">{b.text}</div>
-                <CharStrip text={b.text} confidence={b.confidence} />
+                <div className="whitespace-pre">
+                  {kindBadge && (
+                    <span
+                      className={`mr-1 text-[9px] ${isHandwritten ? "text-purple-700" : "text-fuchsia-700"}`}
+                      aria-hidden
+                    >
+                      {kindBadge}
+                    </span>
+                  )}
+                  {b.text}
+                </div>
+                <CharStrip text={b.text} confidence={b.confidence} chars={b.chars} />
                 {isHover && (
-                  <div className="pointer-events-none absolute -top-1 left-1/2 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-2 py-1 text-[10px] font-sans text-ink-800 shadow-lg whitespace-nowrap">
-                    <span className="font-mono">{b.text}</span>
-                    <span className="mx-1.5 text-ink-300">·</span>
-                    <span className={`font-semibold ${c.text}`}>{pct}%</span>
+                  <div className="pointer-events-none absolute -top-1 left-1/2 -translate-x-1/2 -translate-y-full rounded-md border border-zinc-200 bg-white px-2 py-1 text-[10px] font-sans text-ink-800 shadow-lg whitespace-nowrap z-20">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono">{b.text}</span>
+                      <span className="text-ink-300">·</span>
+                      <span className={`font-semibold ${c.text}`}>word {pct}%</span>
+                      {isHandwritten && (
+                        <span className="ml-1 rounded-full bg-purple-100 px-1.5 py-0.5 text-[9px] font-semibold text-purple-900">handwritten</span>
+                      )}
+                      {isStamp && (
+                        <span className="ml-1 rounded-full bg-fuchsia-100 px-1.5 py-0.5 text-[9px] font-semibold text-fuchsia-900">stamp</span>
+                      )}
+                    </div>
+                    {b.chars && b.chars.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
+                        {b.chars.map((ch, j) => {
+                          const cb = bucketOf(ch.confidence);
+                          const cls =
+                            cb === "high" ? "text-emerald-700" : cb === "mid" ? "text-amber-700" : "text-rose-700";
+                          return (
+                            <span key={j} className={`tabular-nums ${cls}`}>
+                              {ch.char === " " ? "␣" : ch.char}{" "}
+                              <span className="opacity-70">{Math.round(ch.confidence * 100)}%</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

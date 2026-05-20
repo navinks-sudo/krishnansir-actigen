@@ -1,7 +1,4 @@
 backend/.venv/
-backend/app/storage/*
-!backend/app/storage/.gitkeep
-backend/app/visionmax.db
 backend/__pycache__/
 backend/**/__pycache__/
 backend/**/*.pyc
@@ -10,7 +7,22 @@ frontend/dist/
 frontend/.vite/
 .DS_Store
 
-# Secrets — never commit
+# ── Data shipped with the repo for prod parity ─────────────────────────
+# The SQLite DB, every uploaded / enhanced raster, and the Real-ESRGAN
+# weights are committed so deploying from GitHub yields the same documents
+# the operator sees locally. To start from scratch in production, delete
+# backend/app/visionmax.db and backend/app/storage/ before first boot.
+#
+#   backend/app/visionmax.db        — committed
+#   backend/app/storage/            — committed
+#   backend/app/weights/            — committed (64 MB Real-ESRGAN x2plus model)
+#
+# Keep ad-hoc debug artifacts out of the bundle:
+backend/app/storage/_test_*
+backend/app/storage/_tmp_*
+backend/app/storage/_smoke_*
+
+# ── Secrets — never commit ─────────────────────────────────────────────
 .env
 .env.*
 !.env.example
@@ -42,3 +54,13 @@ frontend/.eslintcache
 Thumbs.db
 desktop.ini
 *.log
+
+# Local-only debug / test artifacts (created by ad-hoc curl probes)
+/.token
+/abs_response.json
+/ocr_response.json
+/tr_response.json
+/doc5.json
+/doc8_ocr_result.json
+/enhance.ndjson
+/enhance2.ndjson

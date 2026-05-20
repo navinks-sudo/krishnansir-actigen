@@ -42,26 +42,26 @@ def stage_config_public() -> dict[str, Any]:
         "ocr": {
             "title": "Text IQ (OCR)",
             "sop_target_default": None,
-            "notes": "Uses Tesseract when installed; EasyOCR fallback. QC edits drive CER.",
+            "notes": "Gemini Vision OCR. QC edits drive CER.",
         },
         "doc_class": {
             "title": "Document classification",
             "sop_target_default": None,
-            "notes": "Gemini when GEMINI_API_KEY set; else TF-IDF. Top class + score bars.",
+            "notes": "Gemini classification over OCR text. Top class + score bars.",
         },
         "index_genius": {
             "title": "Index Genius",
             "sop_target_default": None,
-            "notes": "Per-class strict schema (Master Data dropdowns). Gemini fills fields; regex fallback.",
+            "notes": "Per-class strict schema (Master Data dropdowns). Gemini fills fields.",
         },
         "abstractor": {
             "title": "Abstractor",
             "sop_target_default": None,
-            "notes": "Gemini 3-sentence summary per page when OCR exists; LSA fallback without a key.",
+            "notes": "Gemini 3-sentence summary per page and overall.",
         },
         "lingua": {
             "title": "Lingua AI",
             "sop_target_default": None,
-            "notes": "Target language from supported list; per-page translation when pages exist.",
+            "notes": "Gemini translation to the selected target language.",
         },
     }

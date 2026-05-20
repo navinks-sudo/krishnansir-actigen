@@ -769,6 +769,164 @@ export default function QCEnhancement({
         pageProgress={pageProgress}
       />
 
+      {ready && (() => {
+        const reports = pages
+          .map((p) => p.enhancement_report)
+          .filter((r): r is NonNullable<typeof r> => Boolean(r));
+        if (!reports.length) return null;
+        const avg = (key: "paper_lift" | "ink_deepen" | "mean_shift" | "pct_pixels_changed") =>
+          reports.reduce((a, r) => a + (r[key] as number), 0) / reports.length;
+        const pageWarnings = pages
+          .map((p, i) => ({ i, w: p.enhancement_report?.content_warning ?? null }))
+          .filter((x): x is { i: number; w: string } => Boolean(x.w));
+        const verdicts = Array.from(new Set(reports.map((r) => verdictLabel(r.verdict))));
+        const skewVals = reports
+          .map((r) => r.skew_angle_deg)
+          .filter((v): v is number => typeof v === "number");
+        const maxAbsSkew = skewVals.length
+          ? Math.max(...skewVals.map((s) => Math.abs(s)))
+          : null;
+        const initialQs = gaugeInitial ?? 0;
+        const postQs = gaugePost ?? 0;
+        const qsJumped = postQs - initialQs >= 30;
+        const suspicious = pageWarnings.length > 0 || (qsJumped && avg("pct_pixels_changed") > 0.6);
+        return (
+          <section
+            className={`surface p-4 md:p-5 border shadow-sm space-y-4 ${
+              suspicious ? "border-rose-300 bg-rose-50/30" : "border-emerald-200 bg-emerald-50/20"
+            }`}
+            aria-label="Enhancement QC Workbench"
+          >
+            <header className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="font-display text-lg font-bold text-ink-900 flex items-center gap-2">
+                  <SlidersHorizontal className="w-5 h-5 text-violet-700" />
+                  Enhancement QC Workbench
+                </h3>
+                <p className="text-xs text-ink-600 mt-1 leading-snug max-w-2xl">
+                  Verify the enhanced raster before approving. QS gains alone don't prove the page is
+                  intact — review the diff stats and any warnings below, then Approve, Reject (re-run
+                  same SOP), or Restore (rebuild from original).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button type="button" onClick={restoreAuto} disabled={busy || tuning} className="btn-soft text-sm">
+                  <RefreshCw className="w-4 h-4" /> Restore from original
+                </button>
+                <button type="button" onClick={reject} disabled={busy || tuning} className="btn-danger text-sm">
+                  <X className="w-4 h-4" /> Reject
+                </button>
+                <button type="button" onClick={approve} disabled={busy || tuning} className="btn-primary text-sm">
+                  <Check className="w-4 h-4" /> Approve & Continue
+                </button>
+              </div>
+            </header>
+
+            {suspicious && (
+              <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
+                <strong className="font-semibold">Possible content damage.</strong>{" "}
+                {pageWarnings.length > 0
+                  ? pageWarnings.map((x) => `Page ${x.i + 1}: ${x.w}`).join(" · ")
+                  : `Post QS jumped ${(postQs - initialQs).toFixed(1)} pts while ${(avg("pct_pixels_changed") * 100).toFixed(0)}% of pixels changed — review carefully before approving.`}
+              </div>
+            )}
+
+            <dl className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+              <div className="rounded-lg bg-white border border-ink-100 px-3 py-2">
+                <dt className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">QS Initial → Post</dt>
+                <dd className="font-mono text-base tabular-nums text-ink-900 mt-0.5">
+                  {initialQs.toFixed(1)} <span className="text-ink-400">→</span> {postQs.toFixed(1)}
+                  <span className={`ml-1 text-xs ${postQs - initialQs >= 0 ? "text-emerald-700" : "text-rose-700"}`}>
+                    {postQs - initialQs >= 0 ? "+" : ""}{(postQs - initialQs).toFixed(1)}
+                  </span>
+                </dd>
+              </div>
+              <div className="rounded-lg bg-white border border-ink-100 px-3 py-2">
+                <dt className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">Paper lift / Ink deepen</dt>
+                <dd className="font-mono text-base tabular-nums text-ink-900 mt-0.5">
+                  {avg("paper_lift") >= 0 ? "+" : ""}{avg("paper_lift").toFixed(1)} / {avg("ink_deepen") >= 0 ? "+" : ""}{avg("ink_deepen").toFixed(1)}
+                </dd>
+              </div>
+              <div className="rounded-lg bg-white border border-ink-100 px-3 py-2">
+                <dt className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">Pixels changed</dt>
+                <dd className="font-mono text-base tabular-nums text-ink-900 mt-0.5">
+                  {(avg("pct_pixels_changed") * 100).toFixed(1)}%
+                </dd>
+              </div>
+              <div className="rounded-lg bg-white border border-ink-100 px-3 py-2">
+                <dt className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">Deskew applied</dt>
+                <dd className="font-mono text-base tabular-nums text-ink-900 mt-0.5">
+                  {maxAbsSkew == null ? "n/a" : maxAbsSkew < 0.3 ? "0° (skipped)" : `±${maxAbsSkew.toFixed(2)}°`}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="rounded-lg bg-white border border-ink-100 px-3 py-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-500 mb-1 flex items-center gap-2">
+                <span>Algorithm path</span>
+                {(() => {
+                  const anyEsrganUsed = reports.some((r) => r.esrgan_used);
+                  const anyEsrganStatus = reports.find((r) => r.esrgan_status)?.esrgan_status ?? null;
+                  if (anyEsrganUsed) {
+                    return (
+                      <span className="rounded-full bg-violet-100 text-violet-800 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider">
+                        Real-ESRGAN x2 ✓
+                      </span>
+                    );
+                  }
+                  if (anyEsrganStatus) {
+                    return (
+                      <span className="rounded-full bg-ink-100 text-ink-700 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider" title={anyEsrganStatus}>
+                        ESRGAN skipped
+                      </span>
+                    );
+                  }
+                  return null;
+                })()}
+              </div>
+              <p className="text-xs text-ink-800">
+                {verdicts.join(" · ")}
+              </p>
+              <p className="text-[11px] text-ink-500 mt-1 leading-snug">
+                Pipeline: Real-ESRGAN x2 super-resolution → deskew (projection-profile, ±5°) → QS-guided iterative passes (NLMeans → CLAHE → unsharp) → polish (CLAHE 2.3/2.6) → escalation (bilateral, L-channel CLAHE, luminance stretch, blend, deblur, high-key recover). Regression guard ships the original when enhancement's lenient QS dips below it.
+              </p>
+            </div>
+
+            {pages.length > 0 && reports.length > 0 && (
+              <details className="rounded-lg border border-ink-200 bg-white/70">
+                <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-ink-700 select-none">
+                  Per-page diff ({reports.length} page{reports.length === 1 ? "" : "s"})
+                </summary>
+                <div className="divide-y divide-ink-100">
+                  {pages.map((p, i) => {
+                    const r = p.enhancement_report;
+                    if (!r) return null;
+                    return (
+                      <div key={p.page_index} className="flex items-center gap-3 px-3 py-2 text-xs">
+                        <span className="font-mono text-ink-500 w-12 shrink-0">p{i + 1}</span>
+                        <span className="text-ink-800 font-medium w-40 shrink-0 truncate" title={r.verdict}>
+                          {verdictLabel(r.verdict)}
+                        </span>
+                        <span className="font-mono text-ink-700 tabular-nums">
+                          Δp {r.paper_lift >= 0 ? "+" : ""}{r.paper_lift.toFixed(1)} · Δi {r.ink_deepen >= 0 ? "+" : ""}{r.ink_deepen.toFixed(1)} · {(r.pct_pixels_changed * 100).toFixed(1)}%
+                        </span>
+                        <HistogramStrip before={r.hist_before} after={r.hist_after} />
+                        {r.skew_angle_deg != null && Math.abs(r.skew_angle_deg) >= 0.3 && (
+                          <span className="text-[10px] text-violet-700">skew {r.skew_angle_deg >= 0 ? "+" : ""}{r.skew_angle_deg.toFixed(2)}°</span>
+                        )}
+                        {r.content_warning && (
+                          <span className="text-[10px] text-rose-700 font-semibold">⚠ {r.content_warning}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            )}
+          </section>
+        );
+      })()}
+
       <div className="space-y-4">
 
           {canManualQc && (

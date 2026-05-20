@@ -112,3 +112,44 @@ frontend/
 - **Enhancement SOP**: per-document `target_qs` defaults to **100** (range 80–100 via PATCH). Tunables: `ENHANCEMENT_MAX_PASSES`, `ENHANCEMENT_MIN_PASS_IMPROVEMENT`, `ENHANCEMENT_STALL_WINDOW`, `ENHANCEMENT_DEFAULT_TARGET_QS` (see `pipeline_config.py`).
 - **CER**: `jiwer` library. Reference = corrected (human GT), hypothesis = pre-correction model output.
 - **Translation**: free Google endpoint via `deep-translator` (no API key). For production, swap in DeepL or Argos.
+
+## Deploying from GitHub (same DB + documents in production)
+
+The repo ships with **all the data your local instance has** so a fresh deploy yields the same documents, the same pipeline outputs, and the same QC state operators are already used to.
+
+**What travels with the repo:**
+
+| Path | Tracked | Why |
+| --- | --- | --- |
+| `backend/app/visionmax.db` | ✅ | SQLite — every uploaded document, stage state, OCR text, classifications, index metadata, abstracts, translations. |
+| `backend/app/storage/` | ✅ | Original + enhanced rasters referenced by the DB. `_resolve_storage_file` (see `schemas.py`) falls back to `storage/<basename>` when absolute paths don't resolve on a different OS, so paths self-heal cross-machine. |
+| `backend/app/weights/RealESRGAN_x2plus.pth` | ✅ | 64 MB Real-ESRGAN super-resolution weights for image enhancement. |
+| `backend/.env` | ❌ (gitignored) | Holds `GEMINI_API_KEY`. Set it on the production host — see **Secrets** below. |
+
+**On the production host:**
+
+```bash
+git clone <your-repo-url> actigen
+cd actigen
+cp backend/env.example backend/.env
+# Edit backend/.env — set GEMINI_API_KEY=… (rotate from any key that ever touched a public commit)
+cd backend && python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app.main:app --port 8003 &
+cd ../frontend && npm install && npm run build
+# Serve frontend/dist with any static host; point the /api proxy at the backend.
+```
+
+The backend reads `backend/.env` on startup (see `main.py`); the SQLite DB and `storage/` are picked up automatically from the paths committed in the repo. First boot will reuse the existing documents — no migration step needed.
+
+**Secrets — read this:**
+
+`backend/.env` is gitignored and your `GEMINI_API_KEY` will NOT be committed. If you ever pushed a key to a public branch, treat it as compromised and rotate it in [Google AI Studio](https://aistudio.google.com/app/apikey) before deploying.
+
+**To start production from a clean slate** (e.g. you want operators to upload fresh docs):
+
+```bash
+rm backend/app/visionmax.db
+rm -rf backend/app/storage/*
+```
+
+Then start the backend — it will recreate the DB schema and seed the demo admin (`admin` / `admin1`).

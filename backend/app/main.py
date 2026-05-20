@@ -68,5 +68,12 @@ def health():
 
 @app.get("/api/health/ocr")
 def health_ocr():
-    """Whether Tesseract / EasyOCR are usable on this host (no document I/O)."""
+    """Whether Gemini Vision is usable for OCR on this host (no document I/O)."""
     return ocr_service.diagnose_ocr_environment()
+
+
+@app.get("/api/health/esrgan")
+def health_esrgan():
+    """Whether Real-ESRGAN is loaded / loadable for image enhancement."""
+    from .services import esrgan
+    return esrgan.info()

@@ -1,12 +1,17 @@
-"""Gemini (Google Generative Language) client used by the Abstractor.
+"""Gemini (Google Generative Language) client — sole intelligence backend for ACTIGEN.
 
-Set ``GEMINI_API_KEY`` to enable. Optional ``GEMINI_MODEL`` (default ``gemini-1.5-flash``).
+Set ``GEMINI_API_KEY``. Optional: ``GEMINI_MODEL`` (default ``gemini-1.5-flash``) and
+``GEMINI_VISION_MODEL`` (defaults to the same model). All six pipeline stages
+(Text IQ / Doc Class / Index Genius / Abstractor / Lingua AI) route through here.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import mimetypes
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 import urllib.request
@@ -24,6 +29,10 @@ def is_configured() -> bool:
 
 def _model() -> str:
     return os.environ.get("GEMINI_MODEL", _DEFAULT_MODEL).strip() or _DEFAULT_MODEL
+
+
+def _vision_model() -> str:
+    return (os.environ.get("GEMINI_VISION_MODEL") or _model()).strip() or _model()
 
 
 def _post_json(url: str, payload: dict[str, Any], timeout: float = 60.0) -> Optional[dict[str, Any]]:
@@ -81,6 +90,7 @@ def chat_text(
         "generationConfig": {
             "temperature": float(temperature),
             "maxOutputTokens": int(max_tokens),
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     if system:
@@ -125,6 +135,7 @@ def chat_multi(
         "generationConfig": {
             "temperature": float(temperature),
             "maxOutputTokens": int(max_tokens),
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     if system:
@@ -153,11 +164,14 @@ def chat_json(
             "temperature": float(temperature),
             "maxOutputTokens": int(max_tokens),
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
-    data = _post_json(url, payload)
+    # Large JSON responses (e.g. per-character OCR confidence scoring) can take ≫ 60 s
+    # to generate. Match the vision timeout so dense pages don't get cut off mid-stream.
+    data = _post_json(url, payload, timeout=300.0)
     if not data:
         return None
     raw = _extract_text(data)
@@ -167,6 +181,118 @@ def chat_json(
         return json.loads(raw)
     except json.JSONDecodeError:
         # Some Gemini responses wrap JSON in code fences despite the response_mime_type hint.
+        s = raw.strip()
+        if s.startswith("```"):
+            s = s.strip("`").strip()
+            if s.lower().startswith("json"):
+                s = s[4:].strip()
+        try:
+            return json.loads(s)
+        except Exception:
+            return None
+
+
+def _guess_mime(path: str) -> str:
+    mt, _ = mimetypes.guess_type(path)
+    if mt:
+        return mt
+    ext = Path(path).suffix.lower()
+    return {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".png": "image/png", ".webp": "image/webp",
+        ".tif": "image/tiff", ".tiff": "image/tiff",
+        ".bmp": "image/bmp", ".gif": "image/gif",
+    }.get(ext, "image/png")
+
+
+def vision_text(
+    image_path: str,
+    *,
+    system: str,
+    user: str,
+    max_tokens: int = 4096,
+    temperature: float = 0.1,
+) -> Optional[str]:
+    """Send an image + prompt to Gemini, return plain text (OCR-style)."""
+    if not is_configured():
+        return None
+    p = Path(image_path)
+    if not p.is_file():
+        return None
+    try:
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    except Exception as e:
+        logger.warning("vision_text: cannot read %s: %r", image_path, e)
+        return None
+    mime = _guess_mime(image_path)
+    key = os.environ["GEMINI_API_KEY"].strip()
+    url = f"{_API_BASE}/models/{_vision_model()}:generateContent?key={key}"
+    parts: list[dict[str, Any]] = [
+        {"inlineData": {"mimeType": mime, "data": b64}},
+        {"text": user},
+    ]
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": float(temperature),
+            "maxOutputTokens": int(max_tokens),
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    data = _post_json(url, payload, timeout=300.0)
+    if not data:
+        return None
+    return _extract_text(data) or None
+
+
+def vision_json(
+    image_path: str,
+    *,
+    system: str,
+    user: str,
+    max_tokens: int = 2048,
+    temperature: float = 0.1,
+) -> Optional[dict[str, Any]]:
+    """Send an image + prompt to Gemini and parse the JSON reply."""
+    if not is_configured():
+        return None
+    p = Path(image_path)
+    if not p.is_file():
+        return None
+    try:
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    except Exception as e:
+        logger.warning("vision_json: cannot read %s: %r", image_path, e)
+        return None
+    mime = _guess_mime(image_path)
+    key = os.environ["GEMINI_API_KEY"].strip()
+    url = f"{_API_BASE}/models/{_vision_model()}:generateContent?key={key}"
+    parts: list[dict[str, Any]] = [
+        {"inlineData": {"mimeType": mime, "data": b64}},
+        {"text": user},
+    ]
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": float(temperature),
+            "maxOutputTokens": int(max_tokens),
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    data = _post_json(url, payload, timeout=300.0)
+    if not data:
+        return None
+    raw = _extract_text(data)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
         s = raw.strip()
         if s.startswith("```"):
             s = s.strip("`").strip()
