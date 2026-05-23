@@ -3,6 +3,7 @@ import { Play, Languages, Copy, Maximize2, ZoomIn, ZoomOut, Loader2 } from "luci
 import { api, DocumentT } from "../lib/api";
 import StageSourcePages from "./StageSourcePages";
 import ImageLightbox from "./ImageLightbox";
+import RerunStatus from "./RerunStatus";
 
 interface Props {
   doc: DocumentT;
@@ -137,6 +138,13 @@ export default function QCLingua({ doc, onUpdate }: Props) {
           </button>
         </div>
       </div>
+
+      <RerunStatus
+        busy={busy}
+        label={`Lingua AI (${langs[target] || target})`}
+        tone="sky"
+        detail="Asking Gemini to translate the OCR text + abstract, preserving formatting and proper nouns."
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:items-start">
         <div className="lg:sticky lg:top-2 self-start flex flex-col gap-2">

@@ -341,9 +341,14 @@ function enhancePctFromEvent(e: Record<string, unknown>, fallbackTargetQs: numbe
 export async function enhanceWithProgress(
   id: number,
   onProgress: (p: EnhanceProgress) => void,
-  fallbackTargetQs = 95
+  fallbackTargetQs = 95,
+  opts: { skipEsrgan?: boolean; force?: boolean } = {},
 ): Promise<DocumentT> {
-  const r = await fetch(`${API}/pipeline/${id}/enhance`, {
+  const qs = new URLSearchParams();
+  if (opts.skipEsrgan) qs.set("skip_esrgan", "true");
+  if (opts.force) qs.set("force", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const r = await fetch(`${API}/pipeline/${id}/enhance${suffix}`, {
     method: "POST",
     headers: { ...authHeaders(), Accept: "application/x-ndjson" },
   });

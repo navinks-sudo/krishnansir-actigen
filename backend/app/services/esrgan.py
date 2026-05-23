@@ -9,6 +9,7 @@ working (the legacy QS-guided path remains as a safety net inside ``enhancement.
 """
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import threading
@@ -23,9 +24,19 @@ logger = logging.getLogger(__name__)
 _WEIGHTS_DIR = Path(__file__).resolve().parents[1] / "weights"
 _DEFAULT_WEIGHTS = _WEIGHTS_DIR / "RealESRGAN_x2plus.pth"
 
+# Cap ESRGAN input to a bounded long-side so memory pressure per page is predictable.
+# A typical 1654x2339 scan upscaled 2× → ~15 megapixels of tile work — after 6+ pages
+# the PyTorch CPU allocator accumulates enough fragments that the OS starts swapping
+# and inference grinds to a halt. Pre-downsampling caps per-page allocator size and
+# keeps long-running multi-page jobs progressing at a steady pace.
+_ESRGAN_INPUT_MAX_PX = int(os.environ.get("ESRGAN_INPUT_MAX_LONG_SIDE_PX", "1200").strip() or 1200)
+_ESRGAN_TILE = int(os.environ.get("ESRGAN_TILE", "256").strip() or 256)
+
 _upscaler = None
 _upscaler_lock = threading.Lock()
+_inference_lock = threading.Lock()  # serialise inference: realesrgan model isn't thread-safe
 _init_error: Optional[str] = None
+_run_count = 0  # bookkeeping for periodic gc.collect() between page runs
 
 
 def is_available() -> bool:
@@ -80,13 +91,13 @@ def _build_upscaler():
                 scale=2,
                 model_path=str(weights),
                 model=model,
-                tile=256,         # tile so CPU runs in bounded memory
+                tile=_ESRGAN_TILE,  # smaller tile = lower peak memory per inference
                 tile_pad=10,
                 pre_pad=0,
-                half=False,       # FP32 on CPU
+                half=False,         # FP32 on CPU
                 gpu_id=None,
             )
-            logger.info("Real-ESRGAN loaded from %s (scale=2, tile=256)", weights)
+            logger.info("Real-ESRGAN loaded from %s (scale=2, tile=%d)", weights, _ESRGAN_TILE)
         except Exception as e:  # pragma: no cover
             _init_error = f"Real-ESRGAN load failed: {e!r}"
             logger.warning(_init_error)
@@ -102,22 +113,64 @@ def upscale_bgr(img_bgr: np.ndarray, *, keep_size: bool = True) -> Optional[np.n
     geometry the rest of the pipeline expects.
 
     Returns ``None`` when Real-ESRGAN is not available so callers can fall back.
+
+    Memory hygiene for long-running multi-page jobs:
+      * Pre-downsample to ``ESRGAN_INPUT_MAX_LONG_SIDE_PX`` (default 1200) so each
+        page consumes a predictable amount of CPU allocator pages.
+      * Run inside ``torch.no_grad()`` to avoid building an autograd graph we never use.
+      * Force ``gc.collect()`` after every Nth page so the Python GC reaps the temp
+        tensors the model leaves behind — without this the 6th–7th page on CPU
+        starts swapping and the run looks stuck.
+      * Serialise via a process-wide lock; the realesrgan model is not thread-safe.
     """
+    global _run_count
     if img_bgr is None or img_bgr.size == 0:
         return None
     up = _build_upscaler()
     if up is None:
         return None
+
+    # Remember the original geometry so we can restore it after the round-trip.
+    h0, w0 = img_bgr.shape[:2]
+    work = img_bgr
+    long_side = max(h0, w0)
+    if long_side > _ESRGAN_INPUT_MAX_PX:
+        scale = _ESRGAN_INPUT_MAX_PX / float(long_side)
+        new_w = max(1, int(round(w0 * scale)))
+        new_h = max(1, int(round(h0 * scale)))
+        work = cv2.resize(img_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        logger.debug("ESRGAN pre-resize: %dx%d -> %dx%d", w0, h0, new_w, new_h)
+
     try:
-        out_bgr, _ = up.enhance(img_bgr, outscale=2.0)
-    except Exception as e:
-        logger.exception("Real-ESRGAN inference failed: %r", e)
-        return None
+        import torch  # local import — module-level import already attempted in _build_upscaler.
+    except Exception:
+        torch = None  # type: ignore
+
+    with _inference_lock:
+        try:
+            if torch is not None and hasattr(torch, "no_grad"):
+                with torch.no_grad():
+                    out_bgr, _ = up.enhance(work, outscale=2.0)
+            else:
+                out_bgr, _ = up.enhance(work, outscale=2.0)
+        except Exception as e:
+            logger.exception("Real-ESRGAN inference failed: %r", e)
+            return None
+        finally:
+            _run_count += 1
+            # GC every page on CPU — keeps peak RSS bounded across long batches.
+            if _run_count % 1 == 0:
+                gc.collect()
+                if torch is not None and getattr(torch, "cuda", None) and torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+
     if out_bgr is None:
         return None
     if keep_size:
-        h, w = img_bgr.shape[:2]
-        out_bgr = cv2.resize(out_bgr, (w, h), interpolation=cv2.INTER_AREA)
+        out_bgr = cv2.resize(out_bgr, (w0, h0), interpolation=cv2.INTER_AREA)
     return out_bgr
 
 

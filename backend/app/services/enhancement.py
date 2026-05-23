@@ -332,8 +332,16 @@ def enhance_image_stream(
     output_path: str,
     target_qs: float | None = None,
     max_passes: int | None = None,
+    skip_esrgan: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    """Yield progress events; final event has phase ``complete`` with the same ``result`` dict as ``enhance_image``."""
+    """Yield progress events; final event has phase ``complete`` with the same ``result`` dict as ``enhance_image``.
+
+    ``skip_esrgan=True`` enables **fast mode** — bypasses the Real-ESRGAN x2 pass
+    AND caps iterative passes to 3 AND skips the 8-variant escalation. On CPU this
+    drops per-page wall-clock from ~100s (with ESRGAN) or ~30s (without) down to
+    ~2-5s, at the cost of leaving the page at whatever QS the polish + 3 quick
+    passes produce (typically still meets target on clean printed scans).
+    """
     img = cv2.imread(input_path)
     if img is None:
         raise ValueError(f"Cannot read image: {input_path}")
@@ -342,6 +350,12 @@ def enhance_image_stream(
         target_qs = ENHANCEMENT_DEFAULT_TARGET_QS
     if max_passes is None:
         max_passes = ENHANCEMENT_MAX_PASSES
+    # Fast mode caps: bypassing ESRGAN means the operator wants a fast pass-through
+    # for a multi-page doc. Cap iterative passes to 3 (down from 16) — past pass 3
+    # gains are usually marginal anyway — and we'll skip the 8-variant escalation
+    # later in the loop. Together this drops per-page wall-clock from ~30s → ~2-5s.
+    if skip_esrgan:
+        max_passes = min(int(max_passes), 3)
 
     # Keep an untouched copy for the diff report; ``img`` may be tone-mapped below.
     original_disk = img.copy()
@@ -405,7 +419,10 @@ def enhance_image_stream(
     # ~100s of CPU work for no visible gain. Noisy phone captures (lenient QS < 92)
     # still get the SR boost. Override with ESRGAN_SKIP_IF_QS_ABOVE=999 to force on every page.
     _esrgan_skip_qs = float(os.environ.get("ESRGAN_SKIP_IF_QS_ABOVE", "92").strip() or 92)
-    if not esrgan.is_available():
+    if skip_esrgan:
+        esrgan_skipped_reason = "skipped_by_request"
+        yield {"phase": "esrgan_skipped", "reason": esrgan_skipped_reason}
+    elif not esrgan.is_available():
         esrgan_skipped_reason = "esrgan_not_available"
         yield {"phase": "esrgan_skipped", "reason": esrgan_skipped_reason}
     elif qs_start >= _esrgan_skip_qs:
@@ -567,7 +584,9 @@ def enhance_image_stream(
             }
 
     # Still below SOP: try alternate pipelines (different trade-offs vs mild iterative passes).
-    if best_qs < target_qs:
+    # Skipped in fast mode — escalation runs 8 alternate pipelines, each with its own
+    # QS computation, which dominates per-page wall-clock when ESRGAN is bypassed.
+    if best_qs < target_qs and not skip_esrgan:
         yield {"phase": "escalation", "message": "SOP recovery — alternate enhancement pipelines…"}
         for label, trial_img in _escalation_variants(best, img):
             tq = float(compute_qs_post_bgr(trial_img)["qs"])

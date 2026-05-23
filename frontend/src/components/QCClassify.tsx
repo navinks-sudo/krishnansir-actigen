@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import { Play, Check, X, RotateCcw, Tags, Pencil } from "lucide-react";
 import { api, DocumentT } from "../lib/api";
 import StageSourcePages from "./StageSourcePages";
+import RerunStatus from "./RerunStatus";
 
 interface Props {
   doc: DocumentT;
@@ -162,6 +163,14 @@ export default function QCClassify({ doc, onUpdate }: Props) {
       {subtitle && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">{subtitle}</div>
       )}
+
+      <RerunStatus
+        busy={busy}
+        label="Doc Class"
+        tone="rose"
+        detail="Asking Gemini to classify the OCR text into one of the 12 Mizoram Legislative Assembly document classes."
+      />
+
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:items-start">
         <div className="lg:sticky lg:top-2 self-start flex flex-col gap-2">

@@ -57,10 +57,9 @@ desktop.ini
 
 # Local-only debug / test artifacts (created by ad-hoc curl probes)
 /.token
-/abs_response.json
-/ocr_response.json
-/tr_response.json
-/doc5.json
-/doc8_ocr_result.json
-/enhance.ndjson
-/enhance2.ndjson
+# Any *_result.json / *_response.json from probing endpoints
+/*_result.json
+/*_response.json
+/doc*.json
+# NDJSON streams from /enhance probes
+/*.ndjson

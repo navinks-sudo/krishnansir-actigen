@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Play, Check, X, RotateCcw, Network, Plus, Trash2, FileSearch, GripVertical, Sparkles, Loader2 } from "lucide-react";
 import { api, DocumentT } from "../lib/api";
 import StageSourcePages from "./StageSourcePages";
+import RerunStatus from "./RerunStatus";
 
 type SchemaField = {
   name: string;
@@ -170,6 +171,13 @@ export default function QCIndex({ doc, onUpdate }: Props) {
           )}
         </div>
       </div>
+
+      <RerunStatus
+        busy={busy}
+        label="Index Genius"
+        tone="emerald"
+        detail="Asking Gemini for class-specific metadata + handwritten archival annotations (Session, Filing Date, Reference Code)."
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:items-start">
         <div className="lg:sticky lg:top-2 self-start flex flex-col gap-2">

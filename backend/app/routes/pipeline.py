@@ -114,25 +114,45 @@ def _advance_stage(doc: Document):
 
 
 def _reset_to_stage(doc: Document, stage: str) -> None:
-    """Re-running an earlier stage must rewind `current_stage` back to that stage.
-    Otherwise the QC banner / approve button still target the later stage the
-    pipeline had advanced to, so the Re-run feels like nothing happened.
+    """Pin ``current_stage`` to whichever stage the operator just ran.
+
+    Two cases this handles:
+      1. Re-running an EARLIER stage (e.g. doc already at ``abstractor`` qc_pending,
+         operator goes back to ``index_genius`` and clicks Re-run) — rewinds so the
+         QC banner / Approve button target the stage the operator is editing.
+      2. Running a LATER stage out of order (e.g. doc at ``doc_class``, operator
+         clicks Re-run on Abstract panel) — advances current_stage so the UI
+         reflects the work that was actually done. Without this the UI keeps
+         showing the old stage and Re-run looks like a no-op.
+
+    In both cases the runner has just produced fresh output for ``stage`` — the
+    most faithful state is "doc is at this stage now".
     """
-    if stage not in STAGE_ORDER:
-        return
-    try:
-        cur_idx = STAGE_ORDER.index(doc.current_stage) if doc.current_stage in STAGE_ORDER else len(STAGE_ORDER)
-    except ValueError:
-        cur_idx = len(STAGE_ORDER)
-    target_idx = STAGE_ORDER.index(stage)
-    if target_idx <= cur_idx:
+    if stage in STAGE_ORDER:
         doc.current_stage = stage
 
 
 # ---------- Stage 1: Enhancement ----------
 @router.post("/{doc_id}/enhance")
-def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    """Streams NDJSON progress lines, then a final ``document`` line (see frontend ``enhanceWithProgress``)."""
+def run_enhancement(
+    doc_id: int,
+    force: bool = False,
+    skip_esrgan: bool = False,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Streams NDJSON progress lines, then a final ``document`` line (see frontend ``enhanceWithProgress``).
+
+    Resumable for multi-page docs: pages with an existing enhanced raster on disk are
+    skipped so a 10+ page run that disconnected last time picks up where it left off.
+
+    Query params:
+      ``?force=true``         re-run every page (skip the resume optimisation).
+      ``?skip_esrgan=true``   bypass Real-ESRGAN for this run. Pages get only the
+                              QS-guided polish (~1s each instead of ~100s) — useful
+                              when an operator wants a multi-page doc through the
+                              pipeline quickly and doesn't need the SR boost.
+    """
     head = db.query(Document).filter(Document.id == doc_id).first()
     if not head:
         raise HTTPException(404, "Not found")
@@ -140,6 +160,8 @@ def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Dep
         raise HTTPException(400, "Document has no source image")
 
     def ndjson():
+        force_enhance = bool(force)
+        skip_esrgan_flag = bool(skip_esrgan)
         last_result = None
         passes_max = 0
         try:
@@ -167,6 +189,7 @@ def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Dep
                     str(enhanced_path),
                     target_qs=float(doc.target_qs),
                     max_passes=ENHANCEMENT_MAX_PASSES,
+                    skip_esrgan=skip_esrgan_flag,
                 ):
                     if evt.get("phase") == "complete":
                         last_result = evt["result"]
@@ -199,51 +222,165 @@ def run_enhancement(doc_id: int, db: Session = Depends(get_db), user: User = Dep
                 return
 
             # Multi-page: run SOP enhancement on every raster page; doc.enhanced_path = page 0 (OCR / tune).
+            # Resumable: pages with a valid enhanced file on disk are skipped so a 10+ page
+            # doc that timed out / disconnected last run picks up where it left off rather
+            # than re-running ESRGAN's 100-second CPU pass on each finished page.
+            # Pass ``?force=true`` to the route to override (e.g. after editing target_qs).
             total = len(pages)
+            skipped_count = 0
+
+            # Partition into already-done (instant skip) vs to-process.
+            todo: list[tuple[int, Any, Path]] = []
             for idx, page in enumerate(pages):
                 out_path = (STORAGE_DIR / f"enh_{Path(page.image_path).name}").resolve()
-                for evt in enhancement.enhance_image_stream(
-                    page.image_path,
-                    str(out_path),
-                    target_qs=float(doc.target_qs),
-                    max_passes=ENHANCEMENT_MAX_PASSES,
-                ):
-                    if evt.get("phase") == "complete":
-                        last_result = evt["result"]
-                        passes_max = max(passes_max, int(last_result["passes"]))
-                        continue
-                    payload = {**evt, "page_index": idx + 1, "page_total": total}
-                    yield json.dumps(payload, default=str) + "\n"
+                already_done = (
+                    not force_enhance
+                    and page.enhanced_path
+                    and page.post_qs is not None
+                    and Path(page.enhanced_path).is_file()
+                )
+                if already_done:
+                    skipped_count += 1
+                    yield json.dumps({
+                        "phase": "page_skipped",
+                        "page_index": idx + 1,
+                        "page_total": total,
+                        "reason": "already_enhanced",
+                        "post_qs": float(page.post_qs),
+                    }, default=str) + "\n"
+                    yield json.dumps({
+                        "phase": "page_complete",
+                        "page_index": page.page_index + 1,
+                        "page_index_zero": page.page_index,
+                        "page_total": total,
+                        "enhanced_path": page.enhanced_path,
+                        "post_qs": float(page.post_qs),
+                        "initial_qs": float(page.initial_qs) if page.initial_qs is not None else None,
+                        "updated_at": None,
+                        "enhancement_report": page.enhancement_report,
+                        "resumed": True,
+                    }, default=str) + "\n"
+                    continue
+                todo.append((idx, page, out_path))
 
-                pg = db.query(DocumentPage).filter(DocumentPage.id == page.id).one()
-                pg.enhanced_path = str(out_path)
-                pg.post_qs = round(float(compute_qs_post(str(out_path))["qs"]), 2)
-                src_img = _resolve_storage_file(page.image_path) or page.image_path
-                pg.initial_qs = round(float(compute_qs(str(src_img))["qs"]), 2)
-                if last_result and isinstance(last_result.get("report"), dict):
-                    pg.enhancement_report = last_result["report"]
-                # Bump the document's updated_at so the frontend's cacheVersion changes and the
-                # Enhanced raster URL re-fetches with the freshly written file.
-                doc_row = db.query(Document).filter(Document.id == doc_id).first()
-                if doc_row is not None:
-                    doc_row.updated_at = datetime.utcnow()
-                db.commit()
-                # Stream a per-page completion event so the UI can render this page's enhanced raster
-                # immediately, without waiting for the rest of the document to finish.
-                # ``page_index`` here is 1-based to match the other progress events; the 0-based
-                # ``page_index_zero`` is provided so the frontend can patch the matching DocumentPage row.
-                page_done_payload = {
-                    "phase": "page_complete",
-                    "page_index": pg.page_index + 1,
-                    "page_index_zero": pg.page_index,
+            # Parallel page enhancement when ESRGAN is bypassed. cv2 ops release the GIL,
+            # so ThreadPoolExecutor gives near-linear speedup up to CPU core count.
+            # With ESRGAN on, the realesrgan inference lock serialises anyway, so a worker
+            # pool would only add overhead — keep that path sequential.
+            if skip_esrgan_flag and len(todo) > 1:
+                workers = max(1, min(int(os.environ.get("ENHANCE_PARALLEL_WORKERS", "4").strip() or 4), len(todo)))
+                yield json.dumps({
+                    "phase": "parallel_fast",
+                    "workers": workers,
+                    "pending_pages": len(todo),
                     "page_total": total,
-                    "enhanced_path": pg.enhanced_path,
-                    "post_qs": pg.post_qs,
-                    "initial_qs": pg.initial_qs,
-                    "updated_at": (doc_row.updated_at.isoformat() if doc_row and doc_row.updated_at else None),
-                    "enhancement_report": pg.enhancement_report,
-                }
-                yield json.dumps(page_done_payload, default=str) + "\n"
+                }, default=str) + "\n"
+
+                def _worker(page_image_path: str, page_out_path: str) -> dict | None:
+                    """Run the synchronous enhance loop and return the final result dict."""
+                    result_local = None
+                    for evt in enhancement.enhance_image_stream(
+                        page_image_path,
+                        page_out_path,
+                        target_qs=float(doc.target_qs),
+                        max_passes=ENHANCEMENT_MAX_PASSES,
+                        skip_esrgan=True,
+                    ):
+                        if evt.get("phase") == "complete":
+                            result_local = evt["result"]
+                    return result_local
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(_worker, page.image_path, str(out_path)): (idx, page, out_path)
+                        for (idx, page, out_path) in todo
+                    }
+                    for fut in as_completed(futures):
+                        idx, page, out_path = futures[fut]
+                        try:
+                            last_result = fut.result()
+                        except Exception as e:
+                            yield json.dumps({
+                                "phase": "page_error",
+                                "page_index": idx + 1,
+                                "page_total": total,
+                                "error": repr(e),
+                            }, default=str) + "\n"
+                            continue
+                        if last_result and isinstance(last_result.get("passes"), int):
+                            passes_max = max(passes_max, int(last_result["passes"]))
+                        pg = db.query(DocumentPage).filter(DocumentPage.id == page.id).one()
+                        pg.enhanced_path = str(out_path)
+                        pg.post_qs = round(float(compute_qs_post(str(out_path))["qs"]), 2)
+                        src_img = _resolve_storage_file(page.image_path) or page.image_path
+                        pg.initial_qs = round(float(compute_qs(str(src_img))["qs"]), 2)
+                        if last_result and isinstance(last_result.get("report"), dict):
+                            pg.enhancement_report = last_result["report"]
+                        doc_row = db.query(Document).filter(Document.id == doc_id).first()
+                        if doc_row is not None:
+                            doc_row.updated_at = datetime.utcnow()
+                        db.commit()
+                        yield json.dumps({
+                            "phase": "page_complete",
+                            "page_index": pg.page_index + 1,
+                            "page_index_zero": pg.page_index,
+                            "page_total": total,
+                            "enhanced_path": pg.enhanced_path,
+                            "post_qs": pg.post_qs,
+                            "initial_qs": pg.initial_qs,
+                            "updated_at": (doc_row.updated_at.isoformat() if doc_row and doc_row.updated_at else None),
+                            "enhancement_report": pg.enhancement_report,
+                        }, default=str) + "\n"
+                # GC once after the parallel batch.
+                import gc as _gc
+                _gc.collect()
+            else:
+                # Sequential path: full mode (ESRGAN) or single page. Per-page events stream
+                # in real time so the operator sees iterative progress on each ESRGAN run.
+                for (idx, page, out_path) in todo:
+                    for evt in enhancement.enhance_image_stream(
+                        page.image_path,
+                        str(out_path),
+                        target_qs=float(doc.target_qs),
+                        max_passes=ENHANCEMENT_MAX_PASSES,
+                        skip_esrgan=skip_esrgan_flag,
+                    ):
+                        if evt.get("phase") == "complete":
+                            last_result = evt["result"]
+                            passes_max = max(passes_max, int(last_result["passes"]))
+                            continue
+                        payload = {**evt, "page_index": idx + 1, "page_total": total}
+                        yield json.dumps(payload, default=str) + "\n"
+
+                    pg = db.query(DocumentPage).filter(DocumentPage.id == page.id).one()
+                    pg.enhanced_path = str(out_path)
+                    pg.post_qs = round(float(compute_qs_post(str(out_path))["qs"]), 2)
+                    src_img = _resolve_storage_file(page.image_path) or page.image_path
+                    pg.initial_qs = round(float(compute_qs(str(src_img))["qs"]), 2)
+                    if last_result and isinstance(last_result.get("report"), dict):
+                        pg.enhancement_report = last_result["report"]
+                    doc_row = db.query(Document).filter(Document.id == doc_id).first()
+                    if doc_row is not None:
+                        doc_row.updated_at = datetime.utcnow()
+                    db.commit()
+                    yield json.dumps({
+                        "phase": "page_complete",
+                        "page_index": pg.page_index + 1,
+                        "page_index_zero": pg.page_index,
+                        "page_total": total,
+                        "enhanced_path": pg.enhanced_path,
+                        "post_qs": pg.post_qs,
+                        "initial_qs": pg.initial_qs,
+                        "updated_at": (doc_row.updated_at.isoformat() if doc_row and doc_row.updated_at else None),
+                        "enhancement_report": pg.enhancement_report,
+                    }, default=str) + "\n"
+                    import gc as _gc
+                    _gc.collect()
+                    yield json.dumps({
+                        "phase": "heartbeat",
+                        "after_page": pg.page_index + 1,
+                        "page_total": total,
+                    }, default=str) + "\n"
 
             d = db.query(Document).filter(Document.id == doc_id).first()
             first = (

@@ -4,6 +4,7 @@ import { api, DocumentT } from "../lib/api";
 import StageSourcePages from "./StageSourcePages";
 import ImageLightbox from "./ImageLightbox";
 import DocumentChat from "./DocumentChat";
+import RerunStatus from "./RerunStatus";
 import { documentHasPageMarkers, splitMarkedPages } from "../lib/pageText";
 import { previewCerPercent } from "../lib/cer";
 
@@ -235,6 +236,14 @@ export default function QCAbstract({ doc, onUpdate }: Props) {
           after OCR so each page gets its own summary.
         </div>
       )}
+
+      <RerunStatus
+        busy={busy}
+        label="Abstractor"
+        tone="amber"
+        detail="Asking Gemini for a meaningful 3-sentence summary per page plus an overall document summary."
+      />
+
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:items-start">
         <div className="lg:sticky lg:top-2 self-start flex flex-col gap-2">

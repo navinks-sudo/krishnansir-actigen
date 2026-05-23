@@ -134,6 +134,10 @@ export default function QCEnhancement({
   const [pageProgress, setPageProgress] = useState<
     Record<number, { pct: number; label: string; status: "pending" | "active" | "done" }>
   >({});
+  // Skip-ESRGAN toggle: when checked, the next Run / Re-run bypasses the ~100s/page
+  // Real-ESRGAN x2 pass and uses only the QS-guided polish + iterative loop (~1s/page).
+  // Big win for multi-page docs that don't need the SR boost.
+  const [skipEsrgan, setSkipEsrgan] = useState(false);
   const userTouchedTune = useRef(false);
   const pages = doc.pages ?? [];
 
@@ -312,6 +316,7 @@ export default function QCEnhancement({
           }
         },
         doc.target_qs,
+        { skipEsrgan },
       );
       onUpdate(updatedDoc);
       // Mark all pages done when stream finishes.
@@ -351,7 +356,8 @@ export default function QCEnhancement({
             setEnhancePct(p.pct);
             setEnhanceLabel(p.label);
           },
-          doc.target_qs
+          doc.target_qs,
+          { skipEsrgan, force: true },
         )
       );
       setTune(MANUAL_TUNE_DEFAULTS);
@@ -501,6 +507,54 @@ export default function QCEnhancement({
 
   return (
     <div className="space-y-5">
+      {/* Stuck-run banner: a previous enhancement got killed (server reload, client
+          disconnect, long ESRGAN run aborted) and left the doc at status=processing.
+          The Resume button now picks up only the pages that aren't enhanced yet. */}
+      {doc.status === "processing" && !busy && !chainBusy && (() => {
+        const totalPages = pages.length || 1;
+        const donePages = pages.filter((p) => p.enhanced_path && p.post_qs != null).length;
+        const remaining = totalPages - donePages;
+        const recover = async () => {
+          try {
+            const url = `/api/pipeline/${doc.id}/recover`;
+            const r = await fetch(url, {
+              method: "POST",
+              headers: { ...(await import("../lib/auth")).authHeaders() },
+            });
+            if (r.ok) onUpdate(await r.json());
+          } catch {
+            /* ignore */
+          }
+        };
+        return (
+          <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <strong className="font-semibold">Enhancement was interrupted.</strong> The previous run is
+              still marked <code className="font-mono text-xs">processing</code> but is no longer active —
+              likely a page reload or server restart mid-run.{" "}
+              <span className="text-amber-800">
+                {donePages}/{totalPages} pages already saved · resuming will skip those and only run ESRGAN
+                on the remaining {remaining} page{remaining === 1 ? "" : "s"}.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button type="button" onClick={recover} className="btn-soft text-xs">
+                Reset status
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await recover();
+                  run();
+                }}
+                className="btn-primary text-xs"
+              >
+                Resume enhancement
+              </button>
+            </div>
+          </div>
+        );
+      })()}
       <div className="flex items-end justify-between flex-wrap gap-3">
         <div>
           <h2 className="font-display text-2xl font-bold tracking-tight flex items-center gap-2">
@@ -538,6 +592,27 @@ export default function QCEnhancement({
               className="accent-violet-600"
             />
             Auto-run full pipeline
+          </label>
+          <label
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-semibold shadow-sm cursor-pointer select-none ${
+              skipEsrgan
+                ? "border-amber-300 bg-amber-50 text-amber-900"
+                : "border-emerald-200 bg-emerald-50 text-emerald-900"
+            }`}
+            title={
+              skipEsrgan
+                ? "FAST MODE: skips ESRGAN, caps iterative passes to 3, skips escalation. ~2-5s per page on CPU. Best for multi-page docs."
+                : "Full enhancement: Real-ESRGAN x2 + up to 16 iterative passes + polish + 8 escalation variants. ~30-100s per page on CPU."
+            }
+          >
+            <input
+              type="checkbox"
+              checked={skipEsrgan}
+              onChange={(e) => setSkipEsrgan(e.target.checked)}
+              disabled={busy || chainBusy}
+              className={skipEsrgan ? "accent-amber-600" : "accent-emerald-600"}
+            />
+            {skipEsrgan ? "⚡ Fast mode" : "Full enhancement"}
           </label>
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 shadow-sm">
             <Zap className="w-4 h-4 text-amber-700" />
